@@ -7,6 +7,7 @@
 #include "wacki/log.h"
 #include "wacki/platform/storage.h"
 #include <stdio.h>
+#include <stdint.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <errno.h>
@@ -27,69 +28,78 @@ static void ensure_save_dir(void)
         LOG_INFO("save", "mkdir %s: %s", VITA_SAVE_DIR, strerror(errno));
 }
 
-static int atomic_replace(const char *from, const char *to)
+/* Zapis odporny na brak miejsca i przerwanie: najpierw cały plik .tmp,
+ * potem zamiana nazw. Poprzedni zapis zostaje jako .bak. */
+static int write_checked(const char *path, const void *buf, int size)
 {
-    FILE *src = fopen(from, "rb");
-    FILE *dst;
-    char buf[4096];
-    size_t n;
-    int ok = 1;
-    if (!src) return -1;
-    dst = fopen(to, "wb");
-    if (!dst) { fclose(src); return -1; }
-    while ((n = fread(buf, 1, sizeof buf, src)) > 0) {
-        if (fwrite(buf, 1, n, dst) != n) { ok = 0; break; }
-    }
-    fclose(src);
-    fflush(dst);
-    fclose(dst);
-    if (!ok) {
-        remove(to);
-        return -1;
-    }
-    remove(from);
-    return 0;
+    FILE *fp = fopen(path, "wb");
+    if (!fp) return 0;
+    int ok = fwrite(buf, 1, (size_t)size, fp) == (size_t)size
+          && fflush(fp) == 0;
+    if (fclose(fp) != 0) ok = 0;
+    return ok;
 }
 
-int plat_save_read(void *buf, int size)
+/* Uszkodzony zapis (zły nagłówek lub za krótki) odkładamy jako .bad. */
+static int save_is_damaged(const char *path, int size)
 {
-    FILE *fp;
-    size_t n;
-    ensure_save_dir();
-    fp = fopen(VITA_SAVE_PATH, "rb");
-    if (!fp) {
-        /* fallback: stary plik obok binarki / CWD */
-        fp = fopen(WACKI_SAVE_FILE, "rb");
-        if (!fp) return 0;
+    FILE *fp = fopen(path, "rb");
+    if (!fp) return 0;
+    uint32_t magic = 0;
+    size_t got = fread(&magic, 1, sizeof magic, fp);
+    fseek(fp, 0, SEEK_END);
+    long len = ftell(fp);
+    fclose(fp);
+    if (len == 0) return 0;
+    return got != sizeof magic || magic != WACKI_SAVE_MAGIC || len < size;
+}
+
+static int replace_save(const void *buf, int size, const char *path,
+                        const char *tmp, const char *bak, const char *bad)
+{
+    if (!write_checked(tmp, buf, size)) {
+        LOG_INFO("save", "write %s failed - keeping previous save", tmp);
+        remove(tmp);
+        return 0;
     }
-    n = fread(buf, 1, (size_t)size, fp);
+    const char *aside = save_is_damaged(path, size) ? bad : bak;
+    FILE *old = fopen(path, "rb");
+    int had_old = old != NULL;
+    if (old) fclose(old);
+    if (had_old) {
+        remove(aside);
+        if (rename(path, aside) != 0) { remove(tmp); return 0; }
+    }
+    if (rename(tmp, path) != 0) {
+        if (had_old) rename(aside, path);
+        remove(tmp);
+        return 0;
+    }
+    return 1;
+}
+
+static int read_file_into(const char *path, void *buf, int size)
+{
+    FILE *fp = fopen(path, "rb");
+    if (!fp) return -1;
+    size_t n = fread(buf, 1, (size_t)size, fp);
     fclose(fp);
     return (int)n;
 }
 
+int plat_save_read(void *buf, int size)
+{
+    ensure_save_dir();
+    int n = read_file_into(VITA_SAVE_PATH, buf, size);
+    if (n < 0) n = read_file_into(VITA_SAVE_PATH ".bak", buf, size);
+    /* stary plik obok binarki / CWD */
+    if (n < 0) n = read_file_into(WACKI_SAVE_FILE, buf, size);
+    return n < 0 ? 0 : n;
+}
+
 int plat_save_write(const void *buf, int size)
 {
-    FILE *fp;
-    size_t written;
     ensure_save_dir();
-    fp = fopen(VITA_SAVE_TMP, "wb");
-    if (!fp) {
-        LOG_INFO("save", "fopen(%s) failed: %s", VITA_SAVE_TMP, strerror(errno));
-        return 0;
-    }
-    written = fwrite(buf, 1, (size_t)size, fp);
-    if (written != (size_t)size) {
-        fclose(fp);
-        remove(VITA_SAVE_TMP);
-        LOG_INFO("save", "short write (%lu/%d)", (unsigned long)written, size);
-        return 0;
-    }
-    fflush(fp);
-    fclose(fp);
-    if (atomic_replace(VITA_SAVE_TMP, VITA_SAVE_PATH) != 0) {
-        LOG_INFO("save", "replace failed");
-        return 0;
-    }
-    LOG_INFO("save", "wrote %s (%d bytes)", VITA_SAVE_PATH, size);
-    return 1;
+    return replace_save(buf, size, VITA_SAVE_PATH, VITA_SAVE_TMP,
+                        VITA_SAVE_PATH ".bak", VITA_SAVE_PATH ".bad");
 }
