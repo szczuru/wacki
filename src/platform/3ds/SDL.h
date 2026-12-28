@@ -33,6 +33,10 @@ extern "C" {
 #endif
 
 /* ---- basic SDL integer aliases (used directly by audio.c et al) ---- */
+#ifndef SDL_AUDIO_BITSIZE
+#define SDL_AUDIO_BITSIZE(x) ((x) & 0xFF)
+#endif
+
 typedef uint8_t  Uint8;
 typedef uint16_t Uint16;
 typedef uint32_t Uint32;
