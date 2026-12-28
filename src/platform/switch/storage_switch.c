@@ -13,57 +13,82 @@
 
 #include <switch.h>
 #include <stdio.h>
+#include <stdint.h>
 
-static int atomic_replace(const char *from, const char *to)
+/* Zapis odporny na brak miejsca i przerwanie: najpierw cały plik .tmp,
+ * potem zamiana nazw. Poprzedni zapis zostaje jako .bak. */
+static int write_checked(const char *path, const void *buf, int size)
 {
-    FILE *src = fopen(from, "rb");
-    if (!src) return -1;
-    FILE *dst = fopen(to, "wb");
-    if (!dst) { fclose(src); return -1; }
-
-    char buf[4096];
-    size_t n;
-    int ok = 1;
-    while ((n = fread(buf, 1, sizeof buf, src)) > 0)
-        if (fwrite(buf, 1, n, dst) != n) { ok = 0; break; }
-    fclose(src);
-    fflush(dst);
-    fclose(dst);
-    if (!ok) return -1;
-    remove(from);
-
-    Result rc = fsdevCommitDevice("sdmc");
-    if (R_FAILED(rc))
-        LOG_INFO("save", "fsdevCommitDevice(sdmc) failed (0x%x)", rc);
-    return 0;
+    FILE *fp = fopen(path, "wb");
+    if (!fp) return 0;
+    int ok = fwrite(buf, 1, (size_t)size, fp) == (size_t)size
+          && fflush(fp) == 0;
+    if (fclose(fp) != 0) ok = 0;
+    return ok;
 }
 
-int plat_save_read(void *buf, int size)
+/* Uszkodzony zapis (zły nagłówek lub za krótki) odkładamy jako .bad. */
+static int save_is_damaged(const char *path, int size)
 {
-    FILE *fp = fopen(WACKI_SAVE_FILE, "rb");
+    FILE *fp = fopen(path, "rb");
     if (!fp) return 0;
+    uint32_t magic = 0;
+    size_t got = fread(&magic, 1, sizeof magic, fp);
+    fseek(fp, 0, SEEK_END);
+    long len = ftell(fp);
+    fclose(fp);
+    if (len == 0) return 0;
+    return got != sizeof magic || magic != WACKI_SAVE_MAGIC || len < size;
+}
+
+static int replace_save(const void *buf, int size, const char *path,
+                        const char *tmp, const char *bak, const char *bad)
+{
+    if (!write_checked(tmp, buf, size)) {
+        LOG_INFO("save", "write %s failed - keeping previous save", tmp);
+        remove(tmp);
+        return 0;
+    }
+    const char *aside = save_is_damaged(path, size) ? bad : bak;
+    FILE *old = fopen(path, "rb");
+    int had_old = old != NULL;
+    if (old) fclose(old);
+    if (had_old) {
+        remove(aside);
+        if (rename(path, aside) != 0) { remove(tmp); return 0; }
+    }
+    if (rename(tmp, path) != 0) {
+        if (had_old) rename(aside, path);
+        remove(tmp);
+        return 0;
+    }
+    return 1;
+}
+
+static int read_file_into(const char *path, void *buf, int size)
+{
+    FILE *fp = fopen(path, "rb");
+    if (!fp) return -1;
     size_t n = fread(buf, 1, (size_t)size, fp);
     fclose(fp);
     return (int)n;
 }
 
+int plat_save_read(void *buf, int size)
+{
+    int n = read_file_into(WACKI_SAVE_FILE, buf, size);
+    if (n < 0) n = read_file_into(WACKI_SAVE_FILE ".bak", buf, size);
+    return n < 0 ? 0 : n;
+}
+
 int plat_save_write(const void *buf, int size)
 {
-    const char *tmp = WACKI_SAVE_FILE ".tmp";
-    FILE *fp = fopen(tmp, "wb");
-    if (!fp) return 0;
-
-    size_t written = fwrite(buf, 1, (size_t)size, fp);
-    if (written != (size_t)size) {
-        fclose(fp); remove(tmp);
-        LOG_INFO("save", "short write (%lu/%d)", (unsigned long)written, size);
+    if (!replace_save(buf, size, WACKI_SAVE_FILE, WACKI_SAVE_FILE ".tmp",
+                      WACKI_SAVE_FILE ".bak", WACKI_SAVE_FILE ".bad"))
         return 0;
-    }
-    fflush(fp);
-    fclose(fp);
-
-    if (atomic_replace(tmp, WACKI_SAVE_FILE) != 0) {
-        LOG_INFO("save", "replace(%s->%s) failed", tmp, WACKI_SAVE_FILE);
+    Result rc = fsdevCommitDevice("sdmc");
+    if (R_FAILED(rc)) {
+        LOG_INFO("save", "fsdevCommitDevice(sdmc) failed (0x%x)", rc);
         return 0;
     }
     return 1;
