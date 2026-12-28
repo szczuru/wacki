@@ -88,8 +88,8 @@ void platform_video_toggle_aspect_mode(void)
     g_aspect_mode[15] = '\0';
     apply_aspect_mode(s_fb_w, s_fb_h);
     LOG_INFO("platform", "aspect_mode=%s", g_aspect_mode);
-    extern void ConfigSave(void);
-    ConfigSave();
+    extern void ConfigSave(unsigned changed);
+    ConfigSave(0);
 }
 
 unsigned plat_video_sdl_init_flags(void)
@@ -221,8 +221,7 @@ void plat_video_toggle_fullscreen(void)
     g_fullscreen = !g_fullscreen;
     SDL_SetWindowFullscreen(s_win, g_fullscreen ? SDL_WINDOW_FULLSCREEN_DESKTOP : 0);
     LOG_INFO("platform", "fullscreen=%d", g_fullscreen);
-    extern void ConfigSave(void);
-    ConfigSave();
+    ConfigSave(CFG_FULLSCREEN);
 }
 
 void plat_video_message_box(const char *title, const char *body)
