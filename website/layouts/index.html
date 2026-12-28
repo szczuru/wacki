@@ -21,6 +21,7 @@
 <meta property="og:image:alt" content="Wacki: Kosmiczna rozgrywka — okładka portu" />
 <meta name="twitter:card" content="summary_large_image" />
 <meta property="twitter:image" content="{{ "assets/cover.png" | absURL }}" />
+<meta name="google-site-verification" content="iF6XC5sq8G05TAk_C6iOLS-RHOmH_m_zk6s9lP3ZE5k" />
 
 {{- /* Cover is the LCP element above the fold — preload it. */}}
 <link rel="preload" as="image" href="assets/cover.png" />
@@ -353,6 +354,13 @@
           Tak! Format <code>Wacki.sav</code> jest byte-identyczny z
           oryginałem z 1998 r. Zapisy działają w obie strony — z oryginału
           do portu i z portu z powrotem do <code>WACKI.EXE</code>.
+          Szczegóły formatu są
+          <a
+            href="https://github.com/{{ site.Params.repo }}/blob/master/docs/save-file.md"
+            target="_blank"
+            rel="noopener"
+            >w dokumentacji</a
+          >.
         </p>
       </details>
 
@@ -398,6 +406,8 @@
       </div>
     </div>
   </section>
+
+  {{ partial "itch-news.html" . }}
 
   <section class="support" id="wesprzyj">
     <div class="support__inner">

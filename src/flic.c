@@ -82,6 +82,17 @@ static inline uint16_t rd_u16(const uint8_t *p) {
  * room and bounds worst-case ring memory regardless of interleave. */
 #define VIDEO_RING_MAX              32
 
+/* Frame time when the header has none, and the longest one believed. The
+ * shipped clips run at ~10 fps. The wait between frames does not poll input,
+ * so a damaged field (up to 71 minutes) would freeze the game. */
+#define DEFAULT_FRAME_US            100000u
+#define MAX_FRAME_US                1000000u
+
+/* A frame later than this no longer hurries to catch up. The audio cushion
+ * has run dry by then, so the sound stopped too, and chasing the whole delay
+ * would put the picture ahead of it. */
+#define MAX_CATCH_UP_MS             AUDIO_CUSHION_MS
+
 /* ---- file reader (storage HAL) ----------------------------------------- *
  *
  * The streaming loop issues one read per movi sub-chunk (an 8-byte header
@@ -175,11 +186,16 @@ typedef struct {
 #define WFE_OFF_SAMPLES_PER_SEC         4
 #define WFE_OFF_BITS_PER_SAMPLE         14
 
-/* RIFF chunks are word-aligned: each chunk advances by 8 + size + pad,
- * where pad = (size & 1). */
-static inline uint32_t riff_chunk_advance(uint32_t sz)
+/* Move *pos from one chunk header to the next: 8 + size + pad, chunks being
+ * word-aligned. Returns 0, *pos untouched, when that lands past `end`. The
+ * sum is 64-bit because a damaged size near 4 GB wraps a 32-bit one back
+ * onto the same chunk, and the walk never ends. */
+static int riff_next_chunk(uint32_t *pos, uint32_t sz, uint32_t end)
 {
-    return RIFF_CHUNK_HEADER_BYTES + sz + (sz & 1);
+    uint64_t next = (uint64_t)*pos + RIFF_CHUNK_HEADER_BYTES + sz + (sz & 1);
+    if (next > end) return 0;
+    *pos = (uint32_t)next;
+    return 1;
 }
 
 /* ---- video look-ahead ring ---------------------------------------------- */
@@ -233,11 +249,10 @@ static void parse_avih(AviStream *s, const uint8_t *buf, uint32_t bufsz, uint32_
 }
 
 /* Parse one strl LIST: walk strh (decide audio vs video) + strf
- * (WAVEFORMATEX for audio streams). q points at the first sub-chunk. */
-static void parse_strl(AviStream *s, const uint8_t *buf, uint32_t bufsz,
-                       uint32_t q, uint32_t end)
+ * (WAVEFORMATEX for audio streams). q points at the first sub-chunk,
+ * `end` (≤ the buffer size) past the last one. */
+static void parse_strl(AviStream *s, const uint8_t *buf, uint32_t q, uint32_t end)
 {
-    if (end > bufsz) end = bufsz;
     int is_audio = 0;
     while (q + RIFF_CHUNK_HEADER_BYTES <= end) {
         uint32_t t2 = rd_u32(buf + q);
@@ -253,7 +268,7 @@ static void parse_strl(AviStream *s, const uint8_t *buf, uint32_t bufsz,
                 s->audio_bits            = rd_u16(wfe + WFE_OFF_BITS_PER_SAMPLE);
             }
         }
-        q += riff_chunk_advance(s2);
+        if (!riff_next_chunk(&q, s2, end)) return;
     }
 }
 
@@ -275,7 +290,7 @@ static int avi_parse_header(AviStream *s, const uint8_t *buf, uint32_t bufsz,
         uint32_t sz  = rd_u32(buf + p + 4);
 
         if (tag != FOURCC_LIST) {
-            p += riff_chunk_advance(sz);
+            if (!riff_next_chunk(&p, sz, bufsz)) return 0;
             continue;
         }
         if (p + RIFF_LIST_BODY_OFFSET > bufsz) break;
@@ -287,9 +302,10 @@ static int avi_parse_header(AviStream *s, const uint8_t *buf, uint32_t bufsz,
             continue;
         }
         if (fourcc == FOURCC_STRL) {
-            parse_strl(s, buf, bufsz, p + RIFF_LIST_BODY_OFFSET,
-                       p + RIFF_CHUNK_HEADER_BYTES + sz);
-            p += riff_chunk_advance(sz);
+            uint32_t body = p + RIFF_CHUNK_HEADER_BYTES;
+            uint32_t end  = sz < bufsz - body ? body + sz : bufsz;
+            parse_strl(s, buf, p + RIFF_LIST_BODY_OFFSET, end);
+            if (!riff_next_chunk(&p, sz, bufsz)) return 0;
             continue;
         }
         if (fourcc == FOURCC_MOVI) {
@@ -300,7 +316,7 @@ static int avi_parse_header(AviStream *s, const uint8_t *buf, uint32_t bufsz,
             s->pos      = movi_start;
             return 1;
         }
-        p += riff_chunk_advance(sz);
+        if (!riff_next_chunk(&p, sz, bufsz)) return 0;
     }
     return 0;
 }
@@ -354,9 +370,9 @@ static int stream_pump_one(AviStream *s)
     uint32_t tag = rd_u32(hdr);
     uint32_t sz  = rd_u32(hdr + 4);
     uint32_t pad = (sz & 1);
-    uint32_t next = s->pos + RIFF_CHUNK_HEADER_BYTES + sz + pad;
+    uint32_t next = s->pos;
     /* Truncated / corrupt size field — stop rather than read past movi. */
-    if (next <= s->pos || next > s->movi_end) { s->eof = 1; return 0; }
+    if (!riff_next_chunk(&next, sz, s->movi_end)) { s->eof = 1; return 0; }
 
     if (tag == FOURCC_00DC) {
         uint8_t *data = (uint8_t *)malloc(sz ? sz : 1);
@@ -431,49 +447,11 @@ int PlayFlicAviFile(const char *path)
     }
     LOG_TRACE("avi", "play %s (%dx%d, %u us/frame)", path, s.width, s.height, s.fps_us);
 
-    uint32_t frame_us    = s.fps_us ? s.fps_us : 100000;
+    uint32_t frame_us    = s.fps_us && s.fps_us <= MAX_FRAME_US
+                         ? s.fps_us : DEFAULT_FRAME_US;
     int      frame_count = 0;          /* T29 — batch-test coverage report */
     int      skipped     = 0;          /* user aborted via click/key */
-
-    /* CUMULATIVE deadline scheduling (fixes reported audio/video drift
-     * on slower hardware — a 3DS handheld report, but the bug is here,
-     * not platform-specific, so every port benefits).
-     *
-     * The pacing used to be PER-FRAME: t0 = SDL_GetTicks() at the top of
-     * each loop iteration, then sleep until (t0 + target_ms). That's
-     * fine as long as every single frame finishes decode+present under
-     * budget — but it does NOT catch up when one doesn't. Audio plays
-     * in true real time on its own device/thread/DSP channel, entirely
-     * decoupled from this loop; if frame N's decode+blit overruns its
-     * ~100ms (10fps) budget by even a few ms, that frame's t0..now
-     * window is simply lost — frame N+1's t0 starts fresh from "now",
-     * so the overrun is never repaid. Every stutter permanently shifts
-     * video later relative to audio, and stutters accumulate over a
-     * multi-minute cutscene into a growing, increasingly noticeable
-     * desync — exactly "po kilku chwilach rozjeżdza się audio z video".
-     *
-     * Fixed by scheduling against a single fixed origin (play_start_ms)
-     * plus an absolute per-frame deadline that only ever ADVANCES by
-     * frame_us worth of time, regardless of how any individual frame
-     * performed: deadline_ms = play_start_ms + frame_count*target_ms.
-     * A frame that ran long simply sleeps 0 (deadline already passed)
-     * instead of resetting the clock — so a single slow frame costs
-     * exactly its own overrun, and does not compound into every frame
-     * after it the way the old per-frame t0 did.
-     *
-     * CATCH-UP CAP: if the loop falls far behind (e.g. a multi-second
-     * hitch from a save-file flush, or the very first frame after a
-     * slow disk seek), the naive version of this scheme would try to
-     * blast through every "late" frame back-to-back with zero delay
-     * until it caught up to the deadline — a visible fast-forward
-     * flicker. MAX_CATCHUP_MS caps how far in the past the deadline is
-     * allowed to drift before it gets silently re-anchored to "now",
-     * trading perfect resync for avoiding that flicker; a resync of a
-     * few hundred ms is imperceptible mid-cutscene, unlike a burst of
-     * skipped frames would be. */
-    uint32_t play_start_ms = SDL_GetTicks();
-    uint32_t next_deadline_ms = play_start_ms;
-    #define MAX_CATCHUP_MS 500u
+    uint32_t clock_ms    = 0;          /* start of frame 0; long stalls move it */
 
     /* Consume input latched BEFORE playback began so it can't abort the
      * cutscene on frame 0. The per-stage "transition" AVI (Dane_22 / 32 /
@@ -503,6 +481,7 @@ int PlayFlicAviFile(const char *path)
         VidFrame vf;
         if (!ring_pop(&s, &vf)) break;     /* EOF — nothing left to show */
 
+        if (frame_count == 0) clock_ms = SDL_GetTicks();
         flic_decode_frame(vf.data, vf.size, s.width, s.height);
         free(vf.data);
         ++frame_count;
@@ -523,19 +502,14 @@ int PlayFlicAviFile(const char *path)
         }
 
         if (!g_no_pacing) {
-            uint32_t target_ms = frame_us / 1000;
-            /* Advance the deadline by exactly one frame interval — NOT
-             * "now + target_ms" — so a slow frame's overrun is never
-             * un-done; see this function's setup comment above. */
-            next_deadline_ms += target_ms;
-
-            uint32_t now_ms = SDL_GetTicks();
-            /* Fell too far behind (see MAX_CATCHUP_MS comment above) —
-             * re-anchor rather than let a long burst of already-late
-             * deadlines flush through with zero delay each. */
-            if (now_ms > next_deadline_ms + MAX_CATCHUP_MS)
-                next_deadline_ms = now_ms;
-
+            /* Every deadline is counted from the first frame, not from the
+             * previous one. SDL_Delay wakes up a few ms late, and counted
+             * frame by frame that adds up: the picture fell seconds behind
+             * the sound, which the device plays at its own exact rate. */
+            uint32_t due_ms = clock_ms +
+                              (uint32_t)((uint64_t)frame_count * frame_us / 1000);
+            int32_t  late_ms = (int32_t)(SDL_GetTicks() - due_ms);
+            if (late_ms > MAX_CATCH_UP_MS) clock_ms += (uint32_t)late_ms;
             /* Where the audio device can't buffer a whole frame interval
              * (PS2 audsrv's ring is ~53 ms), spend the inter-frame wait
              * PUMPING — each chunk is fed to the device (which self-paces by
@@ -543,14 +517,12 @@ int PlayFlicAviFile(const char *path)
              * ahead (cap keeps audio from outrunning the picture). Otherwise
              * the device FIFO already holds the cushion, so just sleep. */
             if (plat_avi_audio_needs_pump()) {
-                while (SDL_GetTicks() < next_deadline_ms) {
+                while ((int32_t)(due_ms - SDL_GetTicks()) > 0) {
                     if (!s.eof && s.r_count < 3) stream_pump_one(&s);
                     else SDL_Delay(1);
                 }
-            } else {
-                now_ms = SDL_GetTicks();
-                if (now_ms < next_deadline_ms)
-                    SDL_Delay(next_deadline_ms - now_ms);
+            } else if (late_ms < 0) {
+                SDL_Delay((uint32_t)-late_ms);
             }
         }
     }

@@ -1,88 +1,135 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later
  * Copyright (C) 2026 Mateusz Szuła
  *
- * src/config.c — wacki.cfg: persisted player display/input preferences.
+ * src/config.c — wacki.cfg: persisted player display preferences.
  *
- * Dodane klucze:
- *   aspect_mode=stretch|4:3   — tryb proporcji ekranu
- *   touch_mode=absolute|relative|off — tryb ekranu dotykowego
+ * A tiny key=value file in the working directory (next to Wacki.sav)
+ * remembering the display mode the player chose so the engine doesn't
+ * re-ask every launch. Deliberately NOT stored in Wacki.sav — that
+ * file's WackiSettings struct is byte-compatible with the original
+ * 1998 game and we don't want to break that. wacki.cfg is purely a
+ * port-side convenience.
  *
- * g_aspect_mode i g_touch_mode są zdefiniowane tutaj (nie w video_sdl.c /
- * platform_sdl.c) aby były dostępne dla WSZYSTKICH targetów przez linkowanie
- * config.c — zapobiega undefined reference na PS2 i innych platformach. */
+ * Keys:
+ *   fullscreen=0|1   — start full-screen
+ *   scale=N          — window zoom factor when not full-screen (1..8)
+ *
+ * Precedence: command line over WACKI_* environment over wacki.cfg.
+ * ConfigLoad reads the file and then applies the environment; main.c runs
+ * it before the CLI parser, which writes the same globals last. The first
+ * two are for one run only and never reach the file: ConfigSave stores just
+ * the settings the player changed in the game.
+ *
+ * g_config_first_run is set when no wacki.cfg exists — PlatformInit
+ * uses it to decide whether to show the one-time display-mode
+ * picker. */
 
 #include "wacki.h"
 #include "wacki/log.h"
+
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
-#define WACKI_CFG_PATH "wacki.cfg"
-#define CFG_SCALE_MAX  8
-
-extern int  g_scale_factor;
-extern int  g_fullscreen;
-
-/* Zdefiniowane tutaj — dostępne dla wszystkich targetów. */
-char g_aspect_mode[16] = "stretch";
-char g_touch_mode[16]  = "absolute";
+#define WACKI_CFG_PATH      "wacki.cfg"
+#define CFG_SCALE_MAX       8
 
 int g_config_first_run = 0;
 
-void ConfigSave(void);
+/* Porty konsolowe: proporcje obrazu i tryb dotyku. Zdefiniowane tutaj,
+ * aby linkowały się na wszystkich platformach. */
+char g_aspect_mode[16] = "stretch";   /* stretch | 4:3 */
+char g_touch_mode[16]  = "absolute";  /* absolute | relative | off */
 
-static void normalize_aspect(const char *raw)
+static void set_pref(char *dst, const char *v, const char *a,
+                     const char *b, const char *c)
 {
-    if (!raw) return;
-    if (strncmp(raw,"4:3",3)==0 || strncmp(raw,"4x3",3)==0 || strncmp(raw,"43",2)==0)
-        strncpy(g_aspect_mode, "4:3", 15);
-    else if (strncmp(raw,"stretch",7)==0)
-        strncpy(g_aspect_mode, "stretch", 15);
-    g_aspect_mode[15] = '\0';
+    if (!strcmp(v, a) || !strcmp(v, b) || (c && !strcmp(v, c)))
+        snprintf(dst, 16, "%s", v);
 }
 
-static void normalize_touch(const char *raw)
+/* What wacki.cfg holds. The live g_fullscreen / g_scale_factor may differ
+ * from it, see the precedence above. 0 = scale never chosen. */
+static int s_stored_fullscreen;
+static int s_stored_scale;
+
+/* Display settings from the environment. WACKI_FULLSCREEN=0 counts too: it is
+ * the way to get a window when the file says full-screen. */
+static void apply_display_env(void)
 {
-    if (!raw) return;
-    if      (strncmp(raw,"absolute",8)==0) strncpy(g_touch_mode,"absolute",15);
-    else if (strncmp(raw,"relative",8)==0) strncpy(g_touch_mode,"relative",15);
-    else if (strncmp(raw,"off",3)==0)      strncpy(g_touch_mode,"off",15);
-    g_touch_mode[15] = '\0';
+    const char *env = getenv("WACKI_SCALE");
+    int scale = env ? atoi(env) : 0;
+    if (scale >= 1)
+        g_scale_factor = scale < CFG_SCALE_MAX ? scale : CFG_SCALE_MAX;
+
+    env = getenv("WACKI_FULLSCREEN");
+    if (env && *env) g_fullscreen = (*env != '0');
+
+    env = getenv("WACKI_SCALER");
+    if (env && *env) g_scale_mode = env;
+}
+
+void ConfigSave(unsigned changed);
+
+static void load_file(void)
+{
+    s_stored_fullscreen = 0;
+    s_stored_scale      = 0;
+
+    FILE *fp = fopen(WACKI_CFG_PATH, "r");
+    if (!fp) {
+        /* No config yet → first launch. PlatformInit shows the
+         * display-mode picker (unless a CLI/env flag pre-empts it). */
+        g_config_first_run = 1;
+#if defined(WACKI_SWITCH) || defined(WACKI_VITA) || defined(WACKI_3DS)
+        ConfigSave(0);      /* utwórz plik, żeby dało się go edytować */
+#endif
+        return;
+    }
+    char line[128];
+    while (fgets(line, sizeof line, fp)) {
+        int v;
+        char sv[16];
+        if (sscanf(line, "aspect_mode=%15s", sv) == 1)
+            set_pref(g_aspect_mode, sv, "stretch", "4:3", NULL);
+        else if (sscanf(line, "touch_mode=%15s", sv) == 1)
+            set_pref(g_touch_mode, sv, "absolute", "relative", "off");
+        else if (sscanf(line, "fullscreen=%d", &v) == 1) {
+            g_fullscreen = s_stored_fullscreen = v ? 1 : 0;
+        } else if (sscanf(line, "scale=%d", &v) == 1) {
+            if (v >= 1 && v <= CFG_SCALE_MAX) g_scale_factor = s_stored_scale = v;
+        }
+    }
+    fclose(fp);
+    LOG_INFO("config", "loaded wacki.cfg: fullscreen=%d scale=%d",
+             g_fullscreen, g_scale_factor);
 }
 
 void ConfigLoad(void)
 {
-    FILE *fp = fopen(WACKI_CFG_PATH, "r");
-    if (!fp) {
-        g_config_first_run = 1;
-        ConfigSave();
-        return;
-    }
-    char line[128], sv[16];
-    int v;
-    while (fgets(line, sizeof line, fp)) {
-        if      (sscanf(line,"fullscreen=%d",&v)==1) g_fullscreen = v?1:0;
-        else if (sscanf(line,"scale=%d",&v)==1 && v>=1 && v<=CFG_SCALE_MAX)
-            g_scale_factor = v;
-        else if (sscanf(line,"aspect_mode=%15s",sv)==1) normalize_aspect(sv);
-        else if (sscanf(line,"touch_mode=%15s",sv)==1)  normalize_touch(sv);
-    }
-    fclose(fp);
-    LOG_INFO("config","loaded: fullscreen=%d scale=%d aspect=%s touch=%s",
-             g_fullscreen,g_scale_factor,g_aspect_mode,g_touch_mode);
+    load_file();
+    apply_display_env();
 }
 
-void ConfigSave(void)
+void ConfigSave(unsigned changed)
 {
+    if (changed & CFG_FULLSCREEN) s_stored_fullscreen = g_fullscreen ? 1 : 0;
+    if (changed & CFG_SCALE)      s_stored_scale      = g_scale_factor;
+    int scale = s_stored_scale > 0 ? s_stored_scale : 1;
+
     FILE *fp = fopen(WACKI_CFG_PATH, "w");
-    if (!fp) { LOG_INFO("config","cannot write %s",WACKI_CFG_PATH); return; }
-    fprintf(fp,"# Wacki display/input preferences\n");
-    fprintf(fp,"fullscreen=%d\n", g_fullscreen?1:0);
-    fprintf(fp,"scale=%d\n",      g_scale_factor>0?g_scale_factor:1);
-    fprintf(fp,"# aspect_mode: stretch (pelny ekran) | 4:3 (czarne pasy)\n");
-    fprintf(fp,"aspect_mode=%s\n", g_aspect_mode[0]?g_aspect_mode:"stretch");
-    fprintf(fp,"# touch_mode: absolute | relative | off\n");
-    fprintf(fp,"touch_mode=%s\n",  g_touch_mode[0]?g_touch_mode:"absolute");
+    if (!fp) {
+        LOG_INFO("config", "cannot write %s (display prefs not saved)",
+                 WACKI_CFG_PATH);
+        return;
+    }
+    fprintf(fp, "# Wacki display preferences (port-side, not the save file).\n");
+    fprintf(fp, "# Skasuj ten plik, by ponownie wybrać tryb przy starcie.\n");
+    fprintf(fp, "fullscreen=%d\n", s_stored_fullscreen);
+    fprintf(fp, "scale=%d\n", scale);
+    fprintf(fp, "aspect_mode=%s\n", g_aspect_mode);
+    fprintf(fp, "touch_mode=%s\n", g_touch_mode);
     fclose(fp);
-    LOG_INFO("config","saved: fullscreen=%d scale=%d aspect=%s touch=%s",
-             g_fullscreen,g_scale_factor?g_scale_factor:1,g_aspect_mode,g_touch_mode);
+    LOG_INFO("config", "saved wacki.cfg: fullscreen=%d scale=%d",
+             s_stored_fullscreen, scale);
 }
